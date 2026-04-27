@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+
+import argparse
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+
+GRAPHQL_URL = "https://leetcode.com/graphql"
+
+LANGS = {
+    "cpp": {
+        "leetcode": "cpp",
+        "file": "main.cpp",
+        "prefix": "#include <bits/stdc++.h>\nusing namespace std;\n\n",
+        "suffix": "\n\nint main() {\n    Solution sol;\n\n    return 0;\n}\n",
+        "makefile": """CXX = g++
+CXXFLAGS = -std=c++20 -Wall -Wextra -O2
+
+main: main.cpp
+	$(CXX) $(CXXFLAGS) main.cpp -o main
+
+run: main
+	./main < input.txt
+
+clean:
+	rm -f main
+""",
+        "fallback": "class Solution {\npublic:\n\n};\n",
+    },
+    "go": {
+        "leetcode": "golang",
+        "file": "main.go",
+        "prefix": "package main\n\nimport \"fmt\"\n\n",
+        "suffix": "\n\nfunc main() {\n\tfmt.Println(\"TODO\")\n}\n",
+        "makefile": """run:
+	go run main.go < input.txt
+
+clean:
+	rm -f main
+""",
+        "fallback": "func solve() {\n}\n",
+    },
+    "python": {
+        "leetcode": "python3",
+        "file": "main.py",
+        "prefix": "from typing import *\n\n",
+        "suffix": "\n\nif __name__ == \"__main__\":\n    sol = Solution()\n",
+        "makefile": """run:
+	python3 main.py < input.txt
+
+clean:
+	rm -rf __pycache__
+""",
+        "fallback": "class Solution:\n    pass\n",
+    },
+}
+
+ALIASES = {
+    "c++": "cpp",
+    "py": "python",
+    "python3": "python",
+    "golang": "go",
+}
+
+
+class MarkdownHTMLParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.in_pre = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"p", "div"}:
+            self.parts.append("\n\n")
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag == "li":
+            self.parts.append("\n- ")
+        elif tag == "pre":
+            self.in_pre = True
+            self.parts.append("\n\n```text\n")
+        elif tag == "strong":
+            self.parts.append("**")
+        elif tag == "code" and not self.in_pre:
+            self.parts.append("`")
+
+    def handle_endtag(self, tag):
+        if tag == "pre":
+            self.in_pre = False
+            self.parts.append("\n```\n")
+        elif tag == "strong":
+            self.parts.append("**")
+        elif tag == "code" and not self.in_pre:
+            self.parts.append("`")
+
+    def handle_data(self, data):
+        self.parts.append(html.unescape(data))
+
+    def markdown(self):
+        text = "".join(self.parts)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Scaffold a LeetCode problem locally.")
+    parser.add_argument("problem", help="LeetCode slug or problem URL")
+    parser.add_argument("language", nargs="?", help="Language: cpp, c++, go, golang, py, python, python3")
+    parser.add_argument("--lang", choices=sorted(LANGS), help="Language to scaffold")
+    parser.add_argument("--base", default=str(Path.home() / "code" / "leetcode"), help="Base output directory")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing solution file")
+    parser.add_argument("--no-open", action="store_true", help="Do not open editor after scaffolding")
+    args = parser.parse_args()
+    if args.language and args.lang:
+        parser.error("use either positional language or --lang, not both")
+    args.lang = normalize_lang(args.language or args.lang or "cpp")
+    if args.lang not in LANGS:
+        parser.error(f"unsupported language: {args.language}")
+    return args
+
+
+def normalize_lang(lang):
+    return ALIASES.get(lang, lang)
+
+
+def slug_from_problem(problem):
+    if problem.startswith("http://") or problem.startswith("https://"):
+        path = urllib.parse.urlparse(problem).path.strip("/")
+        parts = path.split("/")
+        if "problems" in parts:
+            index = parts.index("problems")
+            if index + 1 < len(parts) and parts[index + 1]:
+                return parts[index + 1]
+        raise SystemExit(f"could not find problem slug in URL: {problem}")
+    return problem.strip().strip("/")
+
+
+def read_fixture():
+    fixture = os.environ.get("LC_FIXTURE_JSON")
+    if not fixture:
+        return None
+    with open(fixture, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def fetch_question(slug):
+    fixture = read_fixture()
+    if fixture is not None:
+        return fixture["data"]["question"]
+
+    query = """
+    query questionData($titleSlug: String!) {
+      question(titleSlug: $titleSlug) {
+        title
+        titleSlug
+        difficulty
+        content
+        exampleTestcases
+        codeSnippets {
+          langSlug
+          code
+        }
+      }
+    }
+    """
+    payload = json.dumps({"query": query, "variables": {"titleSlug": slug}}).encode("utf-8")
+    request = urllib.request.Request(
+        GRAPHQL_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "lc-scaffold/1.0",
+            "Referer": f"https://leetcode.com/problems/{slug}/",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    if data.get("errors"):
+        raise RuntimeError(data["errors"][0].get("message", "LeetCode GraphQL error"))
+
+    question = data.get("data", {}).get("question")
+    if not question:
+        raise RuntimeError(f"problem not found: {slug}")
+    return question
+
+
+def fallback_question(slug, error):
+    title = slug.replace("-", " ").title()
+    return {
+        "title": title,
+        "titleSlug": slug,
+        "difficulty": "Unknown",
+        "content": f"<p>Could not fetch from LeetCode: {html.escape(str(error))}</p>",
+        "exampleTestcases": "",
+        "codeSnippets": [],
+    }
+
+
+def html_to_markdown(content):
+    parser = MarkdownHTMLParser()
+    parser.feed(content or "")
+    return parser.markdown()
+
+
+def starter_code(question, lang):
+    config = LANGS[lang]
+    target = config["leetcode"]
+    snippets = question.get("codeSnippets") or []
+    code = next((item.get("code", "") for item in snippets if item.get("langSlug") == target), "")
+    if not code.strip():
+        code = config["fallback"]
+    if lang == "python":
+        code = add_python_passes(code)
+    elif lang == "go":
+        code = add_go_zero_returns(code)
+    return config["prefix"] + code.rstrip() + config["suffix"]
+
+
+def add_python_passes(code):
+    lines = code.splitlines()
+    fixed = []
+    for index, line in enumerate(lines):
+        fixed.append(line)
+        stripped = line.strip()
+        if not stripped.endswith(":") or stripped.startswith("#"):
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        next_line = next((candidate for candidate in lines[index + 1 :] if candidate.strip()), "")
+        next_indent = len(next_line) - len(next_line.lstrip(" ")) if next_line else -1
+        if not next_line or next_indent <= indent:
+            fixed.append(" " * (indent + 4) + "pass")
+    return "\n".join(fixed)
+
+
+def add_go_zero_returns(code):
+    lines = code.splitlines()
+    fixed = []
+    for index, line in enumerate(lines):
+        fixed.append(line)
+        return_type = go_return_type(line)
+        if not return_type:
+            continue
+
+        next_line = next((candidate for candidate in lines[index + 1 :] if candidate.strip()), "")
+        if next_line.strip() == "}":
+            fixed.append("\treturn " + go_zero_value(return_type))
+    return "\n".join(fixed)
+
+
+def go_return_type(line):
+    match = re.match(r"\s*func\s+\w+\s*\([^)]*\)\s*([^\s{][^{]*)\s*\{\s*$", line)
+    if not match:
+        return ""
+    return match.group(1).strip()
+
+
+def go_zero_value(return_type):
+    if return_type.startswith(("[]", "*", "map[", "chan ", "func(", "interface{")):
+        return "nil"
+    if return_type == "bool":
+        return "false"
+    if return_type == "string":
+        return '""'
+    return "0"
+
+
+def prompt_markdown(question):
+    body = html_to_markdown(question.get("content", ""))
+    return (
+        f"# {question.get('title', question.get('titleSlug', 'LeetCode Problem'))}\n\n"
+        f"Difficulty: {question.get('difficulty', 'Unknown')}\n\n"
+        f"Link: https://leetcode.com/problems/{question.get('titleSlug')}/\n\n"
+        f"{body}\n"
+    )
+
+
+def write_if_missing(path, content, force=False):
+    if path.exists() and not force:
+        return False
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
+def scaffold(args):
+    lang = normalize_lang(args.lang)
+    slug = slug_from_problem(args.problem)
+    try:
+        question = fetch_question(slug)
+    except (urllib.error.URLError, TimeoutError, RuntimeError, json.JSONDecodeError) as error:
+        print(f"warning: could not fetch from LeetCode: {error}", file=sys.stderr)
+        print("warning: created empty scaffold instead", file=sys.stderr)
+        question = fallback_question(slug, error)
+
+    slug = question.get("titleSlug") or slug
+    problem_dir = Path(args.base).expanduser() / slug
+    problem_dir.mkdir(parents=True, exist_ok=True)
+
+    config = LANGS[lang]
+    solution_path = problem_dir / config["file"]
+    write_if_missing(solution_path, starter_code(question, lang), force=args.force)
+    write_if_missing(problem_dir / "prompt.md", prompt_markdown(question), force=args.force)
+    write_if_missing(problem_dir / "input.txt", (question.get("exampleTestcases") or "").rstrip() + "\n", force=args.force)
+    write_if_missing(problem_dir / "Makefile", config["makefile"], force=args.force)
+
+    print(problem_dir)
+    if not args.no_open:
+        editor = os.environ.get("EDITOR", "nvim")
+        subprocess.run([editor, str(solution_path)], check=False)
+
+
+def main():
+    args = parse_args()
+    scaffold(args)
+
+
+if __name__ == "__main__":
+    main()
